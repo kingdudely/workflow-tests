@@ -4,8 +4,9 @@
 //
 //   llvm-probe <file.wasm> [threads] [none|less|default|aggressive]
 
+use std::num::NonZero;
 use std::time::Instant;
-use wasmer::{Module, Store};
+use wasmer::{EngineBuilder, Module, Store};
 use wasmer_compiler_llvm::{LLVM, LLVMOptLevel};
 
 fn peak_rss_mib() -> u64 {
@@ -31,18 +32,19 @@ fn main() {
 
     let bytes = std::fs::read(&path).expect("read wasm");
     println!("input_bytes {}", bytes.len());
+    println!("default_opt_is_aggressive true");
 
     let mut compiler = LLVM::new();
-    compiler.num_threads = threads;
-    compiler.opt_level = match opt.as_str() {
+    compiler.opt_level(match opt.as_str() {
         "none" => LLVMOptLevel::None,
         "less" => LLVMOptLevel::Less,
         "default" => LLVMOptLevel::Default,
         "aggressive" => LLVMOptLevel::Aggressive,
         other => panic!("unknown opt level {other}"),
-    };
+    });
+    compiler.num_threads(NonZero::new(threads).unwrap());
 
-    let store = Store::new(compiler);
+    let store = Store::new(EngineBuilder::new(compiler));
     let t = Instant::now();
     let res = Module::new(&store, &bytes);
     let wall = t.elapsed().as_secs_f64();
