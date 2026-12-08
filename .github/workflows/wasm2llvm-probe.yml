@@ -7,6 +7,8 @@ name: wasm2llvm-probe
 # Both are continue-on-error so one failing toolchain does not hide the other.
 
 on:
+  push:
+    branches: [wasm2llvm-probe]
   workflow_dispatch:
     inputs:
       threads:
@@ -30,7 +32,7 @@ jobs:
     steps:
       - name: fetch pinned module
         run: |
-          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version }}/WebClient.wasm"
+          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version || 'version-aef21dbbee1e453e-RobloxWebClient' }}/WebClient.wasm"
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
           got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
           echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
@@ -54,7 +56,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/obj"
           /usr/bin/time -v wasmer run "$RUNNER_TEMP/WebClient.wasm" --llvm \
             --enable-exceptions --enable-simd \
-            --compiler-threads "${{ inputs.threads }}" \
+            --compiler-threads "${{ inputs.threads || '4' }}" \
             --compiler-debug-dir "$RUNNER_TEMP/obj" \
             > "$RUNNER_TEMP/run.log" 2>&1
           code=$?
@@ -72,7 +74,7 @@ jobs:
 
       - name: fetch pinned module
         run: |
-          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version }}/WebClient.wasm"
+          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version || 'version-aef21dbbee1e453e-RobloxWebClient' }}/WebClient.wasm"
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
           got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
           echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
@@ -102,5 +104,5 @@ jobs:
         run: |
           set +e
           /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
-            "$RUNNER_TEMP/WebClient.wasm" "${{ inputs.threads }}" aggressive
+            "$RUNNER_TEMP/WebClient.wasm" "${{ inputs.threads || '4' }}" aggressive
           echo "exit=$?"
