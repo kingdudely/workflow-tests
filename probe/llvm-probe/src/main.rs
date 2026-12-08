@@ -6,7 +6,8 @@
 
 use std::num::NonZero;
 use std::time::Instant;
-use wasmer::{EngineBuilder, Module, Store};
+use wasmer::{Module, Store};
+use wasmer_compiler::EngineBuilder;
 use wasmer_compiler_llvm::{LLVM, LLVMOptLevel};
 
 fn peak_rss_mib() -> u64 {
