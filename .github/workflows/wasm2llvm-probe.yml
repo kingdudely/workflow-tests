@@ -1,0 +1,106 @@
+name: wasm2llvm-probe
+
+# Measures wasm -> LLVM IR -> native on the pinned Roblox WebClient.wasm,
+# with no C and no Rust source in between. Two independent attempts:
+#   cli     - prebuilt wasmer, `--llvm`, compile wall up to the link failure
+#   harness - wasmer-compiler-llvm at LLVMOptLevel::Aggressive, compile only
+# Both are continue-on-error so one failing toolchain does not hide the other.
+
+on:
+  workflow_dispatch:
+    inputs:
+      threads:
+        description: compiler threads
+        default: "4"
+      wasm_version:
+        description: webclient upload tag
+        default: version-aef21dbbee1e453e-RobloxWebClient
+
+permissions:
+  contents: read
+
+env:
+  WASM_SHA256: 89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2
+
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    continue-on-error: true
+    steps:
+      - name: fetch pinned module
+        run: |
+          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version }}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
+          test "$got" = "$WASM_SHA256"
+
+      - name: install prebuilt wasmer
+        run: |
+          curl -sSfL https://get.wasmer.io -o /tmp/install.sh
+          sh /tmp/install.sh
+          echo "$HOME/.wasmer/bin" >> "$GITHUB_PATH"
+
+      - name: which compilers the release build has
+        run: |
+          wasmer --version
+          wasmer run --help 2>&1 | grep -E -- '--llvm|--compiler-threads|--enable-exceptions|--enable-simd' \
+            || echo "expected flags not found"
+
+      - name: compile with --llvm (fails later at import linking)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/obj"
+          /usr/bin/time -v wasmer run "$RUNNER_TEMP/WebClient.wasm" --llvm \
+            --enable-exceptions --enable-simd \
+            --compiler-threads "${{ inputs.threads }}" \
+            --compiler-debug-dir "$RUNNER_TEMP/obj" \
+            > "$RUNNER_TEMP/run.log" 2>&1
+          code=$?
+          echo "exit=$code"
+          echo "--- tail ---"
+          tail -50 "$RUNNER_TEMP/run.log"
+          echo "objects_written=$(find "$RUNNER_TEMP/obj" -type f 2>/dev/null | wc -l)"
+
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch pinned module
+        run: |
+          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version }}/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
+          test "$got" = "$WASM_SHA256"
+
+      # wasmer 7.6 ships the LLVM backend against LLVM 22.
+      - name: install LLVM 22
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-svn.asc -o /tmp/llvm.asc
+          sudo mv /tmp/llvm.asc /etc/apt/keyrings/llvm.asc
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
+          /usr/lib/llvm-22/bin/llvm-config --version
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+
+      - name: build harness
+        env:
+          LLVM_SYS_220_PREFIX: /usr/lib/llvm-22
+          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+          LLVM_SYS_222_PREFIX: /usr/lib/llvm-22
+        run: cargo build --release --manifest-path probe/llvm-probe/Cargo.toml
+
+      - name: compile at Aggressive
+        run: |
+          set +e
+          /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
+            "$RUNNER_TEMP/WebClient.wasm" "${{ inputs.threads }}" aggressive
+          echo "exit=$?"

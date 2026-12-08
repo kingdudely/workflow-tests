@@ -1,0 +1,11 @@
+[package]
+name = "llvm-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasmer = "7.6"
+wasmer-compiler-llvm = "7.6"
+
+[profile.release]
+opt-level = 3
