@@ -1,10 +1,17 @@
 name: wasm2llvm-probe
 
-# Measures wasm -> LLVM IR -> native on the pinned Roblox WebClient.wasm,
-# with no C and no Rust source in between. Two independent attempts:
-#   cli     - prebuilt wasmer, `--llvm`, compile wall up to the link failure
-#   harness - wasmer-compiler-llvm at LLVMOptLevel::Aggressive, compile only
-# Both are continue-on-error so one failing toolchain does not hide the other.
+# Compiles the pinned Roblox WebClient.wasm straight to native code through
+# LLVM IR: no C, no Rust source in between. Times Module::new(), so nothing is
+# instantiated and the module needs none of its 331 imports.
+#
+# Reference point, measured 2026-12-08 in this repo (prebuilt wasmer 7.6,
+# `wasmer run --llvm --compiler-threads 4`): the module compiled and failed at
+# the first import with "unknown import", i.e. after codegen completed, in
+# 16 m 48 s wall / 3,881 s user / 389% CPU / 3.0 GiB peak RSS. That run does not
+# pin an LLVM opt level, which is what this harness exists to do.
+#
+# wasmer 7.6 depends on inkwell 0.11 with the `llvm23-1-prefer-static` feature,
+# so the required LLVM is 23, not 22.
 
 on:
   push:
@@ -14,6 +21,9 @@ on:
       threads:
         description: compiler threads
         default: "4"
+      opt:
+        description: "LLVM opt level: none | less | default | aggressive"
+        default: aggressive
       wasm_version:
         description: webclient upload tag
         default: version-aef21dbbee1e453e-RobloxWebClient
@@ -25,50 +35,9 @@ env:
   WASM_SHA256: 89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2
 
 jobs:
-  cli:
+  compile:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
-    continue-on-error: true
-    steps:
-      - name: fetch pinned module
-        run: |
-          url="https://setup.rbxcdn.com/webclient/${{ inputs.wasm_version || 'version-aef21dbbee1e453e-RobloxWebClient' }}/WebClient.wasm"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
-          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
-          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
-          test "$got" = "$WASM_SHA256"
-
-      - name: install prebuilt wasmer
-        run: |
-          curl -sSfL https://get.wasmer.io -o /tmp/install.sh
-          sh /tmp/install.sh
-          echo "$HOME/.wasmer/bin" >> "$GITHUB_PATH"
-
-      - name: which compilers the release build has
-        run: |
-          wasmer --version
-          wasmer run --help 2>&1 | grep -E -- '--llvm|--compiler-threads|--enable-exceptions|--enable-simd' \
-            || echo "expected flags not found"
-
-      - name: compile with --llvm (fails later at import linking)
-        run: |
-          set +e
-          mkdir -p "$RUNNER_TEMP/obj"
-          /usr/bin/time -v wasmer run "$RUNNER_TEMP/WebClient.wasm" --llvm \
-            --enable-exceptions --enable-simd \
-            --compiler-threads "${{ inputs.threads || '4' }}" \
-            --compiler-debug-dir "$RUNNER_TEMP/obj" \
-            > "$RUNNER_TEMP/run.log" 2>&1
-          code=$?
-          echo "exit=$code"
-          echo "--- tail ---"
-          tail -50 "$RUNNER_TEMP/run.log"
-          echo "objects_written=$(find "$RUNNER_TEMP/obj" -type f 2>/dev/null | wc -l)"
-
-  harness:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -80,28 +49,28 @@ jobs:
           echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
           test "$got" = "$WASM_SHA256"
 
-      # wasmer 7.6 ships the LLVM backend against LLVM 22.
-      - name: install LLVM 22
+      - name: install LLVM 23
         run: |
           # apt.llvm.org's llvm-svn.asc is 404 as of 2026-12-08; trusted=yes
           # avoids the key instead of failing the step.
-          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
-          /usr/lib/llvm-22/bin/llvm-config --version
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y llvm-23-dev clang-23
+          sudo apt-get install -y libpolly-23-dev || true
+          /usr/lib/llvm-23/bin/llvm-config --version
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
 
       - name: build harness
         env:
-          LLVM_SYS_220_PREFIX: /usr/lib/llvm-22
-          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-          LLVM_SYS_222_PREFIX: /usr/lib/llvm-22
+          LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
         run: cargo build --release --manifest-path probe/llvm-probe/Cargo.toml
 
-      - name: compile at Aggressive
+      - name: compile
         run: |
           set +e
           /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
-            "$RUNNER_TEMP/WebClient.wasm" "${{ inputs.threads || '4' }}" aggressive
+            "$RUNNER_TEMP/WebClient.wasm" \
+            "${{ inputs.threads || '4' }}" \
+            "${{ inputs.opt || 'aggressive' }}"
           echo "exit=$?"
