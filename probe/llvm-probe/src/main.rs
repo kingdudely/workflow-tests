@@ -1,14 +1,21 @@
-// Compile a wasm module with Wasmer's LLVM backend and time it.
-// Nothing is instantiated, so the module needs no imports: this measures
-// wasm -> LLVM IR -> native only.
+// Compile a wasm module with Wasmer's LLVM backend and report what it emits.
 //
-//   llvm-probe <file.wasm> [threads] [none|less|default|aggressive]
+//   llvm-probe <file.wasm> [threads] [opt] [out-artifact] [debug-dir]
+//
+// `experimental_artifact` is what produces a native ELF image instead of
+// Wasmer's rkyv `.wasmu`: it also forces PIC and the small code model.
+// `module.serialize()` returns those ELF bytes for a native artifact.
+//
+// With a debug dir, LLVM callbacks also write `<kind>.o` (one relocatable
+// object per wasm function), the `.preopt.ll` / `.postopt.ll` IR, and the
+// linked `wasmer-image.so` under `<debug-dir>/<module-hash>/`.
 
 use std::num::NonZero;
+use std::path::PathBuf;
 use std::time::Instant;
 use wasmer::{Module, Store};
 use wasmer_compiler::EngineBuilder;
-use wasmer_compiler_llvm::{LLVM, LLVMOptLevel};
+use wasmer_compiler_llvm::{LLVM, LLVMCallbacks, LLVMOptLevel};
 
 fn peak_rss_mib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -27,13 +34,14 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .expect("usage: llvm-probe <file.wasm> [threads] [opt]");
+        .expect("usage: llvm-probe <file.wasm> [threads] [opt] [out] [debug_dir]");
     let threads: usize = args.next().unwrap_or_else(|| "4".into()).parse().unwrap();
     let opt = args.next().unwrap_or_else(|| "aggressive".into());
+    let out = args.next();
+    let debug_dir = args.next();
 
     let bytes = std::fs::read(&path).expect("read wasm");
     println!("input_bytes {}", bytes.len());
-    println!("default_opt_is_aggressive true");
 
     let mut compiler = LLVM::new();
     compiler.opt_level(match opt.as_str() {
@@ -44,6 +52,13 @@ fn main() {
         other => panic!("unknown opt level {other}"),
     });
     compiler.num_threads(NonZero::new(threads).unwrap());
+    compiler.experimental_artifact(true);
+    if let Some(dir) = debug_dir.as_deref() {
+        compiler.callbacks(Some(
+            LLVMCallbacks::new(PathBuf::from(dir)).expect("create debug dir"),
+        ));
+    }
+    println!("experimental_artifact true (pic + native elf)");
 
     let store = Store::new(EngineBuilder::new(compiler));
     let t = Instant::now();
@@ -51,7 +66,23 @@ fn main() {
     let wall = t.elapsed().as_secs_f64();
 
     match res {
-        Ok(_) => println!("RESULT ok wall_s={wall:.3} threads={threads} opt={opt}"),
+        Ok(module) => {
+            println!("RESULT ok wall_s={wall:.3} threads={threads} opt={opt}");
+            if let Some(out) = out {
+                let t = Instant::now();
+                match module.serialize() {
+                    Ok(data) => {
+                        let n = data.len();
+                        std::fs::write(&out, &data).expect("write artifact");
+                        println!(
+                            "ARTIFACT {out} bytes={n} wall_s={:.3}",
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => println!("ARTIFACT err {e}"),
+                }
+            }
+        }
         Err(e) => println!("RESULT err wall_s={wall:.3} threads={threads} opt={opt} err={e}"),
     }
     println!("peak_rss_MiB {}", peak_rss_mib());

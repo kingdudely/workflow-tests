@@ -1,0 +1,127 @@
+name: wasm2llvm-gate
+
+# Measures the two claims that decide the direct wasm->native route:
+#
+#   1. Does the native artifact expose the wasm imports as plain C symbols a
+#      host can define (348 `env.*` names), or does it load them from a vmctx
+#      table in Wasmer's ABI?
+#   2. On the real 104 MB module, what does the emitted ELF leave undefined,
+#      how big is it, and how long does the PIC/native path take?
+#
+# A tiny module answers (1) cheaply, with per-function objects and a
+# disassembly; the real module answers (2). Neither instantiates anything.
+
+on:
+  push:
+    branches: [wasm2llvm-gate]
+  workflow_dispatch:
+    inputs:
+      threads:
+        description: compiler threads
+        default: "4"
+      opt:
+        description: "LLVM opt level: none | less | default | aggressive"
+        default: aggressive
+
+permissions:
+  contents: read
+
+env:
+  WASM_SHA256: 89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2
+  LLVM: /usr/lib/llvm-23/bin
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install LLVM 23 and wabt
+        run: |
+          # apt.llvm.org's llvm-svn.asc is 404 as of 2026-12-08; trusted=yes
+          # avoids the key instead of failing the step.
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-23-dev clang-23 wabt
+          sudo apt-get install -y libpolly-23-dev || true
+          "$LLVM/llvm-config" --version
+
+      - name: build harness
+        env:
+          LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+        run: cargo build --release --manifest-path probe/llvm-probe/Cargo.toml
+
+      - name: small module - how are imports called?
+        env:
+          THREADS: ${{ inputs.threads || '4' }}
+          OPT: ${{ inputs.opt || 'aggressive' }}
+        run: |
+          set +e
+          mkdir -p gate/small
+          cat > gate/small/test.wat <<'WAT'
+          (module
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 1)
+            (func (export "add") (param i32 i32) (result i32)
+              (call $log (i32.const 7))
+              (i32.add (local.get 0) (local.get 1)))
+          )
+          WAT
+          wat2wasm gate/small/test.wat -o gate/small/test.wasm
+          ./probe/llvm-probe/target/release/llvm-probe \
+            gate/small/test.wasm "$THREADS" "$OPT" gate/small/out.so gate/small/dbg
+          echo "--- files written:"
+          find gate/small -type f | sort
+          echo "--- artifact type:"
+          file gate/small/out.so
+          "$LLVM/llvm-readelf" -h gate/small/out.so | grep -E "Type:|Machine:"
+          echo "--- dynamic undefined symbols of the linked image:"
+          "$LLVM/llvm-nm" -D -u gate/small/out.so
+          echo "--- is the import name 'log' a symbol anywhere in the image?"
+          if "$LLVM/llvm-nm" gate/small/out.so | grep -w log; then
+            echo "IMPORT IS A LINKABLE SYMBOL"
+          else
+            echo "IMPORT IS NOT A LINKABLE SYMBOL"
+          fi
+          echo "--- per-function objects, undefined symbols:"
+          for o in $(find gate/small/dbg -name '*.o' | sort); do
+            echo "== $o"
+            "$LLVM/llvm-nm" -u "$o"
+          done
+          echo "--- call site in the object that defines add:"
+          for o in $(find gate/small/dbg -name '*.o' | sort); do
+            if "$LLVM/llvm-nm" --defined-only "$o" | grep -q ' add'; then
+              echo "== $o"
+              "$LLVM/llvm-objdump" -d --no-show-raw-insn --x86-asm-syntax=intel "$o"
+            fi
+          done
+
+      - name: real module - what is left undefined?
+        env:
+          THREADS: ${{ inputs.threads || '4' }}
+          OPT: ${{ inputs.opt || 'aggressive' }}
+        run: |
+          set +e
+          url="https://setup.rbxcdn.com/webclient/version-aef21dbbee1e453e-RobloxWebClient/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/WebClient.wasm" "$url"
+          got=$(sha256sum "$RUNNER_TEMP/WebClient.wasm" | cut -d' ' -f1)
+          echo "wasm $(stat -c %s "$RUNNER_TEMP/WebClient.wasm") B sha256 $got"
+          test "$got" = "$WASM_SHA256" || exit 2
+          mkdir -p gate/real
+          /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
+            "$RUNNER_TEMP/WebClient.wasm" "$THREADS" "$OPT" gate/real/WebClient.so
+          echo "--- artifact:"
+          file gate/real/WebClient.so
+          ls -l gate/real/WebClient.so
+          echo "--- dynamic undefined symbols (sorted, with counts):"
+          "$LLVM/llvm-nm" -D -u gate/real/WebClient.so | sort > gate/real/undef.txt
+          wc -l gate/real/undef.txt
+          cat gate/real/undef.txt
+          echo "--- any wasm import names among them?"
+          grep -E 'js_|wasi_snapshot|env\.' gate/real/undef.txt || echo "NONE"
+          echo "--- defined dynamic symbols:"
+          "$LLVM/llvm-nm" -D --defined-only gate/real/WebClient.so | wc -l
+          echo "--- NEEDED entries:"
+          "$LLVM/llvm-readelf" -d gate/real/WebClient.so | grep NEEDED || echo "NONE"
