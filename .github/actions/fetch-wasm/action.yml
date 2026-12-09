@@ -1,0 +1,36 @@
+name: fetch-wasm
+description: Download the pinned Roblox WebClient.wasm and verify its SHA-256.
+
+inputs:
+  path:
+    description: destination path
+    required: true
+  version:
+    description: webclient upload tag
+    required: false
+    default: version-aef21dbbee1e453e-RobloxWebClient
+
+outputs:
+  path:
+    description: destination path
+    value: ${{ inputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        WASM_PATH: ${{ inputs.path }}
+        WASM_VERSION: ${{ inputs.version }}
+        WASM_SHA256: 89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2
+      run: |
+        set -euo pipefail
+        url="https://setup.rbxcdn.com/webclient/${WASM_VERSION}/WebClient.wasm"
+        mkdir -p "$(dirname "$WASM_PATH")"
+        curl -fsSL --retry 5 --retry-all-errors -o "$WASM_PATH" "$url"
+        got=$(sha256sum "$WASM_PATH" | cut -d' ' -f1)
+        echo "wasm $(stat -c %s "$WASM_PATH") B sha256 $got"
+        if [ "$got" != "$WASM_SHA256" ]; then
+          echo "::error::pinned module hash mismatch: got $got want $WASM_SHA256"
+          exit 2
+        fi

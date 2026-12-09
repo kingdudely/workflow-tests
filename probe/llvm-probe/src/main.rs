@@ -1,6 +1,6 @@
 // Compile a wasm module with Wasmer's LLVM backend and report what it emits.
 //
-//   llvm-probe <file.wasm> [threads] [opt] [out-artifact] [debug-dir]
+//   llvm-probe <file.wasm> [threads] [opt] [out-artifact] [debug-dir] [target-triple]
 //
 // `experimental_artifact` is what produces a native ELF image instead of
 // Wasmer's rkyv `.wasmu`: it also forces PIC and the small code model.
@@ -16,6 +16,7 @@ use std::time::Instant;
 use wasmer::{Module, Store};
 use wasmer_compiler::EngineBuilder;
 use wasmer_compiler_llvm::{LLVM, LLVMCallbacks, LLVMOptLevel};
+use wasmer_types::target::{Target, Triple};
 
 fn peak_rss_mib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -38,7 +39,10 @@ fn main() {
     let threads: usize = args.next().unwrap_or_else(|| "4".into()).parse().unwrap();
     let opt = args.next().unwrap_or_else(|| "aggressive".into());
     let out = args.next();
-    let debug_dir = args.next();
+    // Empty string means "no debug dir" (shell placeholder when only a
+    // target triple follows).
+    let debug_dir = args.next().filter(|s| !s.is_empty());
+    let target_triple = args.next().filter(|s| !s.is_empty());
 
     let bytes = std::fs::read(&path).expect("read wasm");
     println!("input_bytes {}", bytes.len());
@@ -60,7 +64,15 @@ fn main() {
     }
     println!("experimental_artifact true (pic + native elf)");
 
-    let store = Store::new(EngineBuilder::new(compiler));
+    let mut builder = EngineBuilder::new(compiler);
+    if let Some(t) = target_triple.as_deref() {
+        let triple: Triple = t.parse().expect("parse target triple");
+        // Empty cpu-feature set: the host's x86 features must not leak
+        // into e.g. an aarch64 TargetMachine.
+        builder = builder.set_target(Some(Target::new(triple, enumset::EnumSet::empty())));
+        println!("target_triple {t}");
+    }
+    let store = Store::new(builder);
     let t = Instant::now();
     let res = Module::new(&store, &bytes);
     let wall = t.elapsed().as_secs_f64();

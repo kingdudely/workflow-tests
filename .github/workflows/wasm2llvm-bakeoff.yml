@@ -1,0 +1,379 @@
+name: wasm2llvm-bakeoff
+
+# Bake-off for the direct wasm -> LLVM -> native route on the pinned
+# Roblox WebClient.wasm (104,059,139 B, sha256 in deps/pins of Weblox).
+# Full documentation: bakeoff/README.md. Results table: bakeoff/RESULTS.md.
+#
+# Questions, in order:
+#   1. wasm-opt: what do targeted whole-module passes / -O2 / -O3 cost
+#      (time, RSS, size) and do outputs still validate?
+#   2. Wasmer LLVM (Aggressive): does a wasm-opt pre-pass make the
+#      downstream compile faster/smaller, or is it pure overhead?
+#   3. Wasmer cross-target: can the LLVM backend emit artifacts for
+#      non-host triples from an ubuntu-24.04 runner?
+#   4. WasmEdge / Wasker: do the other public wasm->LLVM translators
+#      complete this module at all, and what IR do they dump?
+#
+# Everything runs on ubuntu-24.04 (4 vCPU / 16 GiB). Artifacts uploaded
+# are logs + summaries only; native outputs stay on the runner.
+
+on:
+  push:
+    branches: [wasm2llvm-bakeoff]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WASM_SHA256: 89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2
+  LLVM23: /usr/lib/llvm-23/bin
+
+concurrency:
+  group: wasm2llvm-bakeoff-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wasm-opt:
+    name: wasm-opt (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [targeted, O2, O3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: install binaryen + wabt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen wabt
+          wasm-opt --version
+          wat2wasm --version | head -1
+      - uses: ./.github/actions/fetch-wasm
+        id: fetch
+        with:
+          path: ${{ runner.temp }}/WebClient.wasm
+      - name: features + baseline counts
+        shell: bash
+        env:
+          WASM: ${{ steps.fetch.outputs.path }}
+        run: |
+          mkdir -p summary
+          {
+            echo "variant=${{ matrix.variant }}"
+            wasm-opt --version
+            echo "--- print-features (input)"
+            wasm-opt --print-features "$WASM" -o /dev/null 2>&1 || true
+            echo "--- input header counts"
+            wasm-objdump -x "$WASM" 2>&1 | grep -E '^(Type|Import|Function|Table|Memory|Global|Export|Elem|Code|Data)\[' || true
+            echo "input_bytes $(stat -c %s "$WASM")"
+            echo "input_sha256 $(sha256sum "$WASM" | cut -d' ' -f1)"
+          } > summary/baseline.txt 2>&1
+          cat summary/baseline.txt
+      - uses: ./.github/actions/wasm-opt-variant
+        id: opt
+        with:
+          variant: ${{ matrix.variant }}
+          input: ${{ steps.fetch.outputs.path }}
+          output: ${{ runner.temp }}/WebClient-${{ matrix.variant }}.wasm
+      - name: validate + measure output
+        if: always()
+        shell: bash
+        env:
+          OUT: ${{ steps.opt.outputs.path }}
+        run: |
+          {
+            echo "--- output"
+            ls -l "$OUT" 2>/dev/null || echo "MISSING $OUT"
+            [ -f "$OUT" ] && stat -c "bytes %s" "$OUT"
+            [ -f "$OUT" ] && sha256sum "$OUT"
+            echo "--- time.log"
+            grep -E "Elapsed|Maximum resident" "${OUT}.time.log" 2>/dev/null || true
+            echo "--- wasm-opt.log tail"
+            tail -20 "${OUT}.wasm-opt.log" 2>/dev/null || true
+            echo "--- wasm-validate --enable-all"
+            wasm-validate --enable-all "$OUT" 2>&1 | head -20; echo "validate_exit=$?"
+            echo "--- output header counts"
+            wasm-objdump -x "$OUT" 2>&1 | grep -E '^(Type|Import|Function|Table|Memory|Global|Export|Elem|Code|Data)\[' || true
+            echo "--- print-features (output)"
+            wasm-opt --print-features "$OUT" -o /dev/null 2>&1 || true
+          } > summary/wasm-opt-${{ matrix.variant }}.txt 2>&1
+          cat summary/wasm-opt-${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasm-opt-${{ matrix.variant }}
+          path: summary/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  wasmer:
+    name: wasmer (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stock, targeted, O2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: install LLVM 23, binaryen, wabt
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-23-dev clang-23 binaryen wabt
+          sudo apt-get install -y libpolly-23-dev || true
+          "$LLVM23/llvm-config" --version
+          wasm-opt --version
+      - uses: ./.github/actions/fetch-wasm
+        id: fetch
+        with:
+          path: ${{ runner.temp }}/WebClient.wasm
+      - uses: ./.github/actions/wasm-opt-variant
+        id: opt
+        with:
+          variant: ${{ matrix.variant }}
+          input: ${{ steps.fetch.outputs.path }}
+          output: ${{ runner.temp }}/WebClient-${{ matrix.variant }}.wasm
+      - name: build probe
+        env:
+          LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+        run: cargo build --release --manifest-path probe/llvm-probe/Cargo.toml
+      - name: wasmer llvm aggressive compile
+        shell: bash
+        env:
+          IN: ${{ steps.opt.outputs.path }}
+          OUT: ${{ runner.temp }}/artifact-${{ matrix.variant }}.bin
+        run: |
+          mkdir -p summary
+          set +e
+          /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
+            "$IN" 4 aggressive "$OUT" > summary/probe.log 2>&1
+          echo "probe_exit=$?" >> summary/probe.log
+          grep -E "Elapsed|Maximum resident" summary/probe.log || true
+          grep -E "RESULT|ARTIFACT|input_bytes|peak_rss" summary/probe.log || true
+      - name: inspect artifact
+        if: always()
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/artifact-${{ matrix.variant }}.bin
+        run: |
+          {
+            echo "variant=${{ matrix.variant }}"
+            echo "input_bytes $(stat -c %s "${{ steps.opt.outputs.path }}" 2>/dev/null || echo missing)"
+            ls -l "$OUT" 2>/dev/null || echo "MISSING artifact"
+            if [ -f "$OUT" ]; then
+              file "$OUT"
+              stat -c "artifact_bytes %s" "$OUT"
+              "$LLVM23/llvm-readelf" -h "$OUT" 2>&1 | grep -E "Type:|Machine:" || true
+              echo "--- dynamic undefined symbols"
+              "$LLVM23/llvm-nm" -D -u "$OUT" 2>&1 | sort > summary/undef.txt || true
+              wc -l summary/undef.txt; cat summary/undef.txt
+              echo "--- defined dynamic symbols count"
+              "$LLVM23/llvm-nm" -D --defined-only "$OUT" 2>&1 | wc -l
+              echo "--- NEEDED"
+              "$LLVM23/llvm-readelf" -d "$OUT" 2>&1 | grep NEEDED || echo NONE
+            fi
+          } > summary/inspect-${{ matrix.variant }}.txt 2>&1
+          cat summary/inspect-${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasmer-${{ matrix.variant }}
+          path: summary/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  wasmer-cross:
+    name: wasmer-cross (${{ matrix.triple }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        triple:
+          - aarch64-unknown-linux-gnu
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: install LLVM 23
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-23-dev clang-23
+          sudo apt-get install -y libpolly-23-dev || true
+          "$LLVM23/llvm-config" --version
+      - uses: ./.github/actions/fetch-wasm
+        id: fetch
+        with:
+          path: ${{ runner.temp }}/WebClient.wasm
+      - name: build probe
+        env:
+          LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+        run: cargo build --release --manifest-path probe/llvm-probe/Cargo.toml
+      - name: wasmer llvm cross compile (stock, aggressive)
+        shell: bash
+        env:
+          IN: ${{ steps.fetch.outputs.path }}
+          OUT: ${{ runner.temp }}/artifact-cross.bin
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          mkdir -p summary
+          set +e
+          /usr/bin/time -v ./probe/llvm-probe/target/release/llvm-probe \
+            "$IN" 4 aggressive "$OUT" "" "$TRIPLE" > summary/probe-cross.log 2>&1
+          echo "probe_exit=$?" >> summary/probe-cross.log
+          grep -E "Elapsed|Maximum resident" summary/probe-cross.log || true
+          grep -E "RESULT|ARTIFACT|target_triple|peak_rss" summary/probe-cross.log || true
+      - name: inspect artifact
+        if: always()
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/artifact-cross.bin
+        run: |
+          {
+            echo "triple=${{ matrix.triple }}"
+            ls -l "$OUT" 2>/dev/null || echo "MISSING artifact"
+            if [ -f "$OUT" ]; then
+              file "$OUT"
+              stat -c "artifact_bytes %s" "$OUT"
+              "$LLVM23/llvm-readelf" -h "$OUT" 2>&1 | head -12 || true
+              "$LLVM23/llvm-nm" -u "$OUT" 2>&1 | sort > summary/undef-cross.txt || true
+              echo "undefined_count $(wc -l < summary/undef-cross.txt)"
+              head -30 summary/undef-cross.txt
+            fi
+          } > summary/inspect-cross.txt 2>&1
+          cat summary/inspect-cross.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasmer-cross-${{ matrix.triple }}
+          path: summary/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  wasmedge:
+    name: wasmedge (0.18.1, O3, --dump)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm wabt
+      - uses: ./.github/actions/fetch-wasm
+        id: fetch
+        with:
+          path: ${{ runner.temp }}/WebClient.wasm
+      - name: download wasmedge 0.18.1
+        shell: bash
+        run: |
+          mkdir -p wasmedge-dist summary/work
+          curl -fsSL --retry 5 -o wasmedge.tar.gz \
+            "https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-ubuntu20.04_x86_64.tar.gz"
+          tar -xzf wasmedge.tar.gz -C wasmedge-dist
+          find wasmedge-dist -maxdepth 4 -type f | head -40
+          BIN=$(find wasmedge-dist -name wasmedge -type f | head -1)
+          echo "BIN=$BIN"
+          echo "$BIN" > summary/wasmedge-bin.txt
+          LIBDIR=$(dirname "$(dirname "$BIN")")/lib
+          [ -d "$LIBDIR" ] && echo "LD_LIBRARY_PATH=$LIBDIR" >> "$GITHUB_ENV" || true
+          LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}" "$BIN" --version || true
+      - name: compile with IR dump at O3
+        shell: bash
+        env:
+          IN: ${{ steps.fetch.outputs.path }}
+        run: |
+          set +e
+          BIN=$(cat summary/wasmedge-bin.txt)
+          cd summary/work
+          /usr/bin/time -v "$BIN" compile --dump --optimize 3 "$IN" "$PWD/out.so" \
+            > ../wasmedge.log 2>&1
+          echo "wasmedge_exit=$?" >> ../wasmedge.log
+          cd ../..
+          {
+            grep -E "Elapsed|Maximum resident" summary/wasmedge.log || true
+            tail -30 summary/wasmedge.log
+            echo "--- outputs"
+            ls -l summary/work || true
+            for f in summary/work/*.ll summary/work/out.so; do
+              [ -f "$f" ] && echo "$f bytes=$(stat -c %s "$f") lines=$(wc -l < "$f" 2>/dev/null || echo '?')"
+            done
+            if [ -f summary/work/out.so ]; then
+              file summary/work/out.so
+              llvm-nm -D -u summary/work/out.so 2>&1 | sort > summary/undef-wasmedge.txt || true
+              echo "undefined_count $(wc -l < summary/undef-wasmedge.txt)"
+              head -30 summary/undef-wasmedge.txt
+            fi
+          } > summary/inspect-wasmedge.txt 2>&1
+          cat summary/inspect-wasmedge.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasmedge
+          path: summary/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  wasker:
+    name: wasker (build + try)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: mewz-project/wasker
+          ref: v0.2.5
+          path: wasker-src
+      - name: install LLVM 22
+        run: |
+          echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev clang-22 libzstd-dev libxml2-dev
+          /usr/lib/llvm-22/bin/llvm-config --version
+      - uses: ./.github/actions/fetch-wasm
+        id: fetch
+        with:
+          path: ${{ runner.temp }}/WebClient.wasm
+      - name: build wasker
+        env:
+          LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+        run: cargo build --release --manifest-path wasker-src/Cargo.toml
+      - name: try wasker on pinned module
+        shell: bash
+        env:
+          IN: ${{ steps.fetch.outputs.path }}
+        run: |
+          mkdir -p summary/work
+          set +e
+          cd summary/work
+          /usr/bin/time -v "$GITHUB_WORKSPACE/wasker-src/target/release/wasker" "$IN" \
+            > ../wasker.log 2>&1
+          echo "wasker_exit=$?" >> ../wasker.log
+          cd ../..
+          {
+            grep -E "Elapsed|Maximum resident" summary/wasker.log || true
+            tail -40 summary/wasker.log
+            echo "--- outputs"
+            ls -l summary/work || true
+            for f in summary/work/wasm.ll summary/work/wasm.o; do
+              [ -f "$f" ] && echo "$f bytes=$(stat -c %s "$f")"
+            done
+          } > summary/inspect-wasker.txt 2>&1
+          cat summary/inspect-wasker.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasker
+          path: summary/
+          retention-days: 30
+          if-no-files-found: ignore

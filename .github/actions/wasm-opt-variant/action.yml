@@ -1,0 +1,85 @@
+name: wasm-opt-variant
+description: >-
+  Produce one wasm-opt variant of the pinned module. Assumes `wasm-opt`
+  (Binaryen) is already installed. Timing goes to <output>.time.log and the
+  wasm-opt log to <output>.wasm-opt.log next to the output file.
+
+inputs:
+  variant:
+    description: stock | targeted | O2 | O3
+    required: true
+  input:
+    required: true
+  output:
+    required: true
+
+outputs:
+  path:
+    value: ${{ inputs.output }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        IN: ${{ inputs.input }}
+        OUT: ${{ inputs.output }}
+      run: |
+        set -uo pipefail
+        mkdir -p "$(dirname "$OUT")"
+        # Features this module actually uses (decoded from sections 1-2 and
+        # the target-features custom section). Enabling a superset is safe:
+        # Binaryen validates the input against them.
+        FEATURES=(
+          --enable-sign-ext --enable-threads --enable-mutable-globals
+          --enable-nontrapping-float-to-int --enable-simd
+          --enable-bulk-memory --enable-exception-handling
+          --enable-tail-call --enable-reference-types
+          --enable-multivalue --enable-relaxed-simd
+          --enable-extended-const
+        )
+        echo "wasm-opt $(wasm-opt --version)"
+        echo "variant=$VARIANT"
+        wasm-opt --print-features "$IN" -o /dev/null || true
+        rc=0
+        case "$VARIANT" in
+          stock)
+            /usr/bin/time -v cp "$IN" "$OUT" 2> "${OUT}.time.log" || rc=$?
+            ;;
+          targeted)
+            # Hand-picked whole-module passes Wasmer's per-function LLVM
+            # pipeline cannot do: cross-function DCE/inlining-adjacent
+            # cleanup, duplicate elimination, directize, code folding.
+            # Deliberately NOT flatten/ssa/inlining here: those are
+            # separate A/B variants if targeted wins.
+            /usr/bin/time -v wasm-opt "${FEATURES[@]}" \
+              --remove-unused-module-elements \
+              --vacuum \
+              --optimize-instructions \
+              --simplify-locals \
+              --coalesce-locals \
+              --duplicate-function-elimination \
+              --directize \
+              --code-folding \
+              --local-cse \
+              --licm \
+              --merge-blocks \
+              --reorder-functions \
+              --reorder-globals \
+              --reorder-locals \
+              "$IN" -o "$OUT" > "${OUT}.wasm-opt.log" 2>&1 || rc=$?
+            ;;
+          O2|O3|O1|Os|Oz)
+            /usr/bin/time -v wasm-opt "${FEATURES[@]}" "-$VARIANT" \
+              "$IN" -o "$OUT" > "${OUT}.wasm-opt.log" 2>&1 || rc=$?
+            ;;
+          *)
+            echo "::error::unknown variant $VARIANT"
+            exit 2
+            ;;
+        esac
+        echo "wasm-opt exit=$rc"
+        grep -E "Elapsed|Maximum resident" "${OUT}.time.log" || true
+        tail -20 "${OUT}.wasm-opt.log" 2>/dev/null || true
+        exit $rc

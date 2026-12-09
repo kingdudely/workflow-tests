@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+enumset = "1"
 wasmer = "7.6"
 wasmer-compiler = "7.6"
 wasmer-compiler-llvm = "7.6"
+wasmer-types = "7.6"
 
 [profile.release]
 opt-level = 3
