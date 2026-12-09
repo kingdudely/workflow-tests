@@ -1,0 +1,36 @@
+name: install-binaryen
+description: >-
+  Install a pinned recent Binaryen release and put wasm-opt on PATH.
+  apt's binaryen (v108 on ubuntu-24.04) is too old for this module:
+  run 48323023718 died with "[parse exception: Bad type form -1]"
+  on the EH tag types. The release .sha256 sidecar is verified.
+
+inputs:
+  version:
+    description: Binaryen release tag
+    required: false
+    default: version_134.a
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BINARYEN_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        asset="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+        base="https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}"
+        dest="${RUNNER_TEMP}/binaryen-${BINARYEN_VERSION}"
+        rm -rf "$dest"; mkdir -p "$dest/dl"
+        curl -fsSL --retry 5 -o "$dest/dl/$asset" "$base/$asset"
+        curl -fsSL --retry 5 -o "$dest/dl/$asset.sha256" "$base/$asset.sha256"
+        expected=$(awk '{print $1}' "$dest/dl/$asset.sha256")
+        got=$(sha256sum "$dest/dl/$asset" | cut -d' ' -f1)
+        echo "binaryen $asset sha256 $got"
+        test "$got" = "$expected" || { echo "::error::binaryen checksum mismatch"; exit 2; }
+        tar -xzf "$dest/dl/$asset" -C "$dest"
+        bin_dir=$(dirname "$(find "$dest" -name wasm-opt -type f | head -1)")
+        echo "binaryen bin_dir $bin_dir"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        "$bin_dir/wasm-opt" --version

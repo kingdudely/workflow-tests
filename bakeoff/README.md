@@ -150,10 +150,12 @@ run ID next to them** (repo rule: every versioned fact names its build).
 
 ## Known pitfalls / gotchas
 
-- apt `binaryen` version on ubuntu-24.04 may trail the local Debian
-  build (v120). If a pass name or `--enable-exception-handling` is
-  rejected, the log says so; pin a Binaryen release tarball in the
-  action instead of accepting silent differences.
+- apt `binaryen` on ubuntu-24.04 is v108 and **cannot parse this
+  module** (`[parse exception: Bad type form -1]` on the EH tag types,
+  measured run 48323023718). The bake-off therefore installs a pinned
+  Binaryen release tarball (`version_134.a`, sha256 sidecar verified)
+  via `.github/actions/install-binaryen`. Do not "simplify" that back
+  to apt.
 - LLVM 23 comes from apt.llvm.org with `[trusted=yes]` because
   `llvm-svn.asc` is 404 (measured 2026-12-08). Keep that.
 - WasmEdge asset layout is discovered with `find` in the workflow —

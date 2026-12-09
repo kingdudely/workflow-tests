@@ -44,12 +44,14 @@ jobs:
         variant: [targeted, O2, O3]
     steps:
       - uses: actions/checkout@v4
-      - name: install binaryen + wabt
+      - name: install wabt
         run: |
           sudo apt-get update
-          sudo apt-get install -y binaryen wabt
-          wasm-opt --version
+          sudo apt-get install -y wabt
           wat2wasm --version | head -1
+      - uses: ./.github/actions/install-binaryen
+      - name: record binaryen version
+        run: wasm-opt --version
       - uses: ./.github/actions/fetch-wasm
         id: fetch
         with:
@@ -123,10 +125,10 @@ jobs:
           echo "deb [trusted=yes] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y llvm-23-dev clang-23 binaryen wabt
+          sudo apt-get install -y llvm-23-dev clang-23 wabt
           sudo apt-get install -y libpolly-23-dev || true
           "$LLVM23/llvm-config" --version
-          wasm-opt --version
+      - uses: ./.github/actions/install-binaryen
       - uses: ./.github/actions/fetch-wasm
         id: fetch
         with:
@@ -185,6 +187,14 @@ jobs:
           path: summary/
           retention-days: 30
           if-no-files-found: ignore
+      - name: fail if probe failed
+        if: always()
+        shell: bash
+        run: |
+          grep -q "RESULT ok" summary/probe.log && grep -q "probe_exit=0" summary/probe.log || {
+            echo "::error::wasmer probe did not succeed (see probe.log summary)"
+            exit 1
+          }
 
   wasmer-cross:
     name: wasmer-cross (${{ matrix.triple }})
@@ -257,6 +267,14 @@ jobs:
           path: summary/
           retention-days: 30
           if-no-files-found: ignore
+      - name: fail if probe failed
+        if: always()
+        shell: bash
+        run: |
+          grep -q "RESULT ok" summary/probe-cross.log && grep -q "probe_exit=0" summary/probe-cross.log || {
+            echo "::error::wasmer cross probe did not succeed (see probe-cross.log summary)"
+            exit 1
+          }
 
   wasmedge:
     name: wasmedge (0.18.1, O3, --dump)
@@ -282,7 +300,9 @@ jobs:
           find wasmedge-dist -maxdepth 4 -type f | head -40
           BIN=$(find wasmedge-dist -name wasmedge -type f | head -1)
           echo "BIN=$BIN"
-          echo "$BIN" > summary/wasmedge-bin.txt
+          # Absolute path: the compile step cd's into summary/work, and a
+          # relative BIN broke run 48323023718 with exit 127.
+          echo "$(realpath "$BIN")" > summary/wasmedge-bin.txt
           LIBDIR=$(dirname "$(dirname "$BIN")")/lib
           [ -d "$LIBDIR" ] && echo "LD_LIBRARY_PATH=$LIBDIR" >> "$GITHUB_ENV" || true
           LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}" "$BIN" --version || true
@@ -321,6 +341,14 @@ jobs:
           path: summary/
           retention-days: 30
           if-no-files-found: ignore
+      - name: fail if wasmedge failed
+        if: always()
+        shell: bash
+        run: |
+          grep -q "wasmedge_exit=0" summary/wasmedge.log || {
+            echo "::error::wasmedge compile failed (see summary/wasmedge.log)"
+            exit 1
+          }
 
   wasker:
     name: wasker (build + try)
@@ -339,6 +367,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y llvm-22-dev clang-22 libzstd-dev libxml2-dev
+          sudo apt-get install -y libpolly-22-dev || true
           /usr/lib/llvm-22/bin/llvm-config --version
       - uses: ./.github/actions/fetch-wasm
         id: fetch
@@ -377,3 +406,11 @@ jobs:
           path: summary/
           retention-days: 30
           if-no-files-found: ignore
+      - name: fail if wasker failed
+        if: always()
+        shell: bash
+        run: |
+          grep -q "wasker_exit=0" summary/wasker.log || {
+            echo "::error::wasker failed (see summary/wasker.log)"
+            exit 1
+          }

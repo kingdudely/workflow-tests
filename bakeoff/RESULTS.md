@@ -10,10 +10,27 @@ Module (all runs): `version-aef21dbbee1e453e-RobloxWebClient`,
 104,059,139 B, sha256 `89741c54…d3c9451e017d2`.
 Runner: `ubuntu-24.04` (4 vCPU / 16 GiB). Wasmer opt: `aggressive`, 4 threads.
 
-## Run 1 — 2026-12-09 (branch wasm2llvm-bakeoff, first push)
+## Run 1 — 2026-12-09 (INVALIDATED for wasm-opt / wasmedge / wasker jobs)
+
+- Workflow run ID: 48323023718
+- wasm-opt version (apt): v108 — **too old**: parse exception
+  `Bad type form -1` (EH tag types). All wasm-opt variants, and the
+  wasmer targeted/O2 jobs that consume them, measured nothing.
+  Fixed by pinning Binaryen `version_134.a` tarballs (see README).
+- wasmedge job: false-green — relative BIN path broke after `cd`
+  (exit 127). Fixed with `realpath` + exit gate.
+- wasker job: build failed, `llvm-sys` needs libPolly (`libpolly-22-dev`
+  added). Module never attempted in run 1.
+- wasmer stock + wasmer-cross jobs unaffected by the above; their
+  summaries remain valid data for run 1.
+- Baseline module counts (from run 1 `baseline.txt`, header-validated):
+  Type[904] Import[349] Function[156294] Table[1] Global[15]
+  Export[86] Elem[1] Code[156294] Data[3682], 104,059,139 B.
+
+## Run 2 — 2026-12-09 (first push with pinned Binaryen 134.a)
 
 - Workflow run ID: _pending_
-- wasm-opt version (apt): _pending_
+- wasm-opt version: Binaryen version_134.a (pinned tarball)
 - Wasmer: 7.6 (probe Cargo.toml pins)
 
 ### wasm-opt variants
