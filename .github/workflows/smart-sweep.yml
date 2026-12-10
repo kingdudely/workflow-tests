@@ -1,0 +1,71 @@
+name: smart-sweep
+
+# PARALLEL smartest-usable-model sweep: one model per runner VM (matrix),
+# each: free disk -> build llama.cpp native -> download ONE model ->
+# bench pp256/tg64 t4 -> 4 greedy reasoning generations with known answers.
+# Goal: pick max reasoning quality that still runs at a usable tok/s in
+# 4 vCPU / 15 GiB. Abliterated builds preferred (see bench-one.sh fallbacks).
+# Fully autonomous (results in artifacts + job summaries); safe to leave
+# running unattended. Runs in parallel with qwen4-max by design.
+
+on:
+  push:
+    branches: [smart-sweep]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        model:
+          - qwen4-ablit-iq2
+          - qwen4-ablit-iq3
+          - qwen4-ablit-iq4
+          - qwen4-ablit-iq1
+          - dsv4-ablit-iq2
+          - flashnext-iq1
+          - glm47flash-iq2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: build llama.cpp (CPU, native AVX-512)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j4 --target llama-bench llama-cli >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version
+
+      - name: bench one model (${{ matrix.model }})
+        run: bash bench-one.sh "${{ matrix.model }}" 2>&1 | tee /tmp/${{ matrix.model }}.log
+
+      - name: summary
+        if: always()
+        run: cat results/result-${{ matrix.model }}.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no result file for ${{ matrix.model }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.model }}
+          path: results/
+          if-no-files-found: ignore
