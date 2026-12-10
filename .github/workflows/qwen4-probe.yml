@@ -1,0 +1,101 @@
+name: qwen4-probe
+
+# Can a 16 GB / 4 vCPU GitHub runner run Qwen4-35B-A3B (IQ2_XXS, 23.4 GB on
+# disk) decently? Local reference (Dell Latitude 3300, i5-8250U, 8 GB RAM,
+# measured 2026-12-10 before the copy was deleted):
+#   llama-bench t=8: pp128 4.14 t/s, tg64 0.15 t/s   (hyperthread thrash)
+#   llama-bench t=4: pp128 5.91 t/s, tg64 2.44 t/s
+#   llama-cli  t=4: generation 2.1 t/s
+#   -lm dio: OOM-killed on 8 GB
+# Runner questions this answers: real disk space after freeing, CPU model /
+# AVX-512?, and pp/tg when the 11.9 GB main shard can stay resident in 16 GB.
+
+on:
+  push:
+    branches: [qwen4-probe]
+  workflow_dispatch:
+    inputs:
+      quant:
+        description: "Unsloth quant dir"
+        default: "UD-IQ2_XXS"
+      threads:
+        description: "llama.cpp threads"
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      QUANT: ${{ inputs.quant || 'UD-IQ2_XXS' }}
+      THREADS: ${{ inputs.threads || '4' }}
+      MODEL_DIR: ${{ github.workspace }}/models
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: runner specs (before disk free)
+        run: |
+          { echo "## runner specs"; echo '```'; lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core|Socket|MHz"; grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E "^avx" | sort -u; free -h; df -h / /home/runner; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: disk after free
+        run: |
+          df -h / | tail -1
+          avail_kb=$(df --output=avail -k / | tail -1)
+          echo "AVAIL_KB=$avail_kb" >> "$GITHUB_ENV"
+          echo "avail: $((avail_kb/1024)) MiB"
+
+      - name: build llama.cpp (CPU, native)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j"$THREADS" --target llama-bench llama-cli >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version
+
+      - name: download model (needs >= 26 GB free)
+        run: |
+          avail_gb=$((AVAIL_KB/1024/1024))
+          echo "free space: ${avail_gb} GB"
+          if [ "$avail_gb" -lt 26 ]; then
+            echo "::error::only ${avail_gb} GB free, need >=26 GB for $QUANT — see disk steps above"
+            exit 1
+          fi
+          mkdir -p "$MODEL_DIR"
+          base="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/$QUANT"
+          for shard in 00001-of-00002 00002-of-00002; do
+            f="Qwen4-35B-A3B-${QUANT}-${shard}.gguf"
+            curl -fL --retry 3 -o "$MODEL_DIR/$f" "$base/$f"
+          done
+          ls -lh "$MODEL_DIR"; df -h / | tail -1; free -h
+
+      - name: bench pp512 / tg128
+        run: |
+          model="$MODEL_DIR/Qwen4-35B-A3B-${QUANT}-00001-of-00002.gguf"
+          ./llama.cpp/build/bin/llama-bench -m "$model" -p 512 -n 128 -r 1 -t "$THREADS" 2>/tmp/bench-err.log | tee /tmp/bench.md
+          { echo; echo "## bench (t=$THREADS, default mmap)"; cat /tmp/bench.md; } >> "$GITHUB_STEP_SUMMARY"
+          tail -5 /tmp/bench-err.log || true
+          free -h; df -h / | tail -1
+
+      - name: cli generation + built-in MTP
+        continue-on-error: true
+        run: |
+          model="$MODEL_DIR/Qwen4-35B-A3B-${QUANT}-00001-of-00002.gguf"
+          ./llama.cpp/build/bin/llama-cli -m "$model" -t "$THREADS" -c 8192 -ctk q8_0 -ctv q8_0 -fa on \
+            --spec-type draft-mtp --spec-draft-n-max 3 \
+            -p "Explain in three short paragraphs why the sky is blue, then give one tip for photographing a sunset." \
+            -n 256 --temp 0.7 -st 2>&1 | tail -20
