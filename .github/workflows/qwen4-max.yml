@@ -1,0 +1,65 @@
+name: qwen4-max
+
+# Squeeze-max + smarter-model probe (follow-up to qwen4-probe run 48634464420:
+# stock Qwen4 IQ2_XXS, tg 10.71 t/s at t=4 on the 4 vCPU / 15 GiB runner).
+# Note the previous run was the STOCK Unsloth quant, not abliterated.
+#
+# Stages in run-max.sh:
+#   1 stock IQ2_XXS speed matrix: t2 vs t4(r3), ub64, --repack 0, -fa off
+#   2 MTP / ngram A/B vs none on identical prompts (stock)
+#   3 ABLITERATED Qwen4 IQ2_XXS (huihui): bench parity + same prompts
+#   4 smarter quant: stock IQ3_XXS bench (+ -lm none RAM-lock attempt)
+#   5 even smarter: DeepSeek V4 Flash abliterated IQ2_XXS (86.7 GB, audreyt)
+#      tiny bench only - expect SSD-streamed slow in 15 GiB RAM
+# RAM note: the VM is fully ours within its allocation (4 vCPU cgroup cap,
+# 15 GiB); -lm none / mmap page-cache residency is the max-RAM lever here.
+
+on:
+  push:
+    branches: [qwen4-max]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  max:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: runner specs
+        run: |
+          { echo "## runner"; echo '```'; lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core"; free -h; df -h / | tail -1; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: build llama.cpp (CPU, native AVX-512)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1 && git rev-parse HEAD
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j4 --target llama-bench llama-cli >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version; df -h / | tail -1
+
+      - name: run all stages
+        run: bash run-max.sh 2>&1 | tee /tmp/run-max.log; echo "SCRIPT_EXIT=${PIPESTATUS[0]}"
+
+      - name: upload log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen4-max-log
+          path: /tmp/run-max.log
+          if-no-files-found: ignore
