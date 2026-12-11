@@ -1,0 +1,71 @@
+name: smart-sweep2
+
+# v2 of the parallel smartest-usable sweep. v1 failures fixed: huihui path
+# prefix (unsloth/<quant>/), hard-fail on empty download, harder prompts
+# (math192 / liars-logic B / count R=11 / percent 80 / merge_intervals),
+# standard pp512/tg128 bench. qwen4-stock job also runs the t2/ub64/
+# repack0/faoff speed variants lost to the v1 bench-arg bug.
+# DeepSeek V4 Flash abliterated excluded: measured tg 0.37 t/s in v1 -
+# disqualified on speed whatever its smarts.
+
+on:
+  push:
+    branches: [smart-sweep2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        model:
+          - qwen4-ablit-iq2
+          - qwen4-ablit-iq3
+          - qwen4-ablit-iq4
+          - qwen4-stock-iq2
+          - glm47flash-iq2
+          - glm47flash-q4
+          - flashnext-iq1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: build llama.cpp (CPU, native AVX-512)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j4 --target llama-bench llama-cli >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version
+
+      - name: bench one model (${{ matrix.model }})
+        run: bash bench-one2.sh "${{ matrix.model }}" 2>&1 | tee /tmp/${{ matrix.model }}.log
+
+      - name: summary
+        if: always()
+        run: cat results/result-${{ matrix.model }}.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no result file for ${{ matrix.model }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result2-${{ matrix.model }}
+          path: results/
+          if-no-files-found: ignore
