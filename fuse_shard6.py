@@ -77,5 +77,5 @@ if __name__ == "__main__":
     mountpoint = sys.argv[1]
     os.makedirs(mountpoint, exist_ok=True)
     print(f"mounting {NAME} ({SIZE} B) from HF at {mountpoint}", flush=True)
-    FUSE(RangeFS(), mountpoint, foreground=False, threaded=True, allow_other=False)
+    FUSE(RangeFS(), mountpoint, foreground=False)
     print("mounted", flush=True)

@@ -54,10 +54,11 @@ def quantize_q2k_rows(x: np.ndarray) -> bytes:
         qs[:, half*32:(half+1)*32] = (b[:,0,:] | (b[:,1,:] << 2) | (b[:,2,:] << 4) | (b[:,3,:] << 6)).astype(np.uint8)
     out = np.empty((n, 84), dtype=np.uint8)
     # write f16 d/dmin explicitly (little-endian fp16 bits)
-    out[:, 0:2] = d16.astype(np.float16).view(np.uint8).reshape(n, 2)
-    out[:, 2:4] = dmin16.astype(np.float16).view(np.uint8).reshape(n, 2)
-    out[:, 4:20] = scale_byte
-    out[:, 20:84] = qs
+    # serialized ggml Q2_K layout (per gguf-py dequantize_blocks): scales|qs|d|dmin
+    out[:, 0:16] = scale_byte
+    out[:, 16:80] = qs
+    out[:, 80:82] = d16.astype(np.float16).view(np.uint8).reshape(n, 2)
+    out[:, 82:84] = dmin16.astype(np.float16).view(np.uint8).reshape(n, 2)
     return out.tobytes()
 
 def main():
