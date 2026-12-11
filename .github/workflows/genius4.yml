@@ -1,0 +1,65 @@
+name: genius4
+
+# v4: FUSE engram (allow_other fix) w/ real engram shard6 in llama.cpp;
+# Strata Linux AppImage launch attempt on Coder+sparse6 model dir;
+# custom numpy Q2_K engram requantizer (validated cosine locally);
+# llama-server prompt-cache timing with proper startup wait.
+
+on:
+  push:
+    branches: [genius4]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  genius:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        job:
+          - ds41-fuse6
+          - strata-appimage
+          - engram-q2k
+          - server-cache2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: build llama.cpp (CPU native + quantize + server)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j4 --target llama-bench llama-cli llama-quantize llama-server >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version; df -h / | tail -1
+
+      - name: run ${{ matrix.job }}
+        run: bash genius4-one.sh "${{ matrix.job }}" 2>&1 | tee /tmp/${{ matrix.job }}.log
+
+      - name: summary
+        if: always()
+        run: cat results/result-${{ matrix.job }}.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no result for ${{ matrix.job }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: genius4-${{ matrix.job }}
+          path: results/
+          if-no-files-found: ignore
