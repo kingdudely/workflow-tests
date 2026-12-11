@@ -1,0 +1,65 @@
+name: genius6
+
+# v6: Strata AppImage desktop launch w/ FUSE real engram (libGL+xvfb);
+# full engram stream-requant to local Q2_K GGUF (64.5GB, header-patched);
+# llama.cpp fit-off last-chance on GSQ-RCO Coder; server-cache4
+# (prefix x200 fits ctx8192, HTTP error bodies printed).
+
+on:
+  push:
+    branches: [genius6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  genius:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        job:
+          - strata-hunt
+          - engram-full-rq
+          - ds41-fitoff
+          - server-cache4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk space
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: build llama.cpp (CPU native + server)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          cd llama.cpp && git log --oneline -1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF > /tmp/cmake.log 2>&1
+          cmake --build build -j4 --target llama-bench llama-cli llama-server >> /tmp/cmake.log 2>&1
+          ./build/bin/llama-bench --version; df -h / | tail -1
+
+      - name: run ${{ matrix.job }}
+        run: bash genius6-one.sh "${{ matrix.job }}" 2>&1 | tee /tmp/${{ matrix.job }}.log
+
+      - name: summary
+        if: always()
+        run: cat results/result-${{ matrix.job }}.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no result for ${{ matrix.job }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: genius6-${{ matrix.job }}
+          path: results/
+          if-no-files-found: ignore
